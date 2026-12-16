@@ -4,10 +4,16 @@ import hashlib
 import difflib
 import pandas
 import numpy
-import nltk
+try:
+    import nltk
+except ImportError:
+    nltk = None
 
-from scipy.stats import wilcoxon
-from statsmodels.stats.contingency_tables import mcnemar
+from scipy.stats import wilcoxon, binomtest
+try:
+    from statsmodels.stats.contingency_tables import mcnemar
+except ImportError:
+    mcnemar = None
 from sklearn.metrics import accuracy_score
 
 
@@ -15,7 +21,9 @@ def word_tokenize(text):
     """
     Function that tokenizes texts into a list of words.
     """
-    return nltk.RegexpTokenizer(r'[ ,;;.!?:-]+', gaps = True).tokenize(text)
+    if nltk is not None:
+        return nltk.RegexpTokenizer(r'[ ,;;.!?:-]+', gaps = True).tokenize(text)
+    return [w for w in re.split(r'[ ,;;.!?:-]+', text) if w]
 
 
 def measure_token_lengths(df, label):
@@ -242,7 +250,14 @@ def calculate_mcnemar(
     ]
 
     # We use Binomial distribution (exact = True).
-    p_value = mcnemar(table, exact = True).pvalue
+    if mcnemar is not None:
+        p_value = mcnemar(table, exact = True).pvalue
+    else:
+        n_disc = int(base_correct_ft_wrong + ft_correct_base_wrong)
+        if n_disc == 0:
+            p_value = 1.0
+        else:
+            p_value = float(binomtest(int(min(base_correct_ft_wrong, ft_correct_base_wrong)), n_disc, 0.5).pvalue)
 
     return p_value
 

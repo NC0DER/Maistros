@@ -20,16 +20,18 @@ from src.config import *
 class GenAI:
     def __init__(
             self: Self, model_name: str, model_seed: int = 42, 
-            temperature: float = 0.0, max_output_tokens: int = 1024) -> None:
+            temperature: float = 0.0, max_output_tokens: int = 1024,
+            quantized: bool = False) -> None:
         """
-        Class constructor which initializes the OpenAI client to access GPT GenAI models.
+        Class constructor which initializes the client/model to access GenAI models.
 
         Parameters
         -----------
         self: the class Object (Self).
-        model_name: the model path from HuggingFace (str).
+        model_name: the model name or path (str).
         model_seed: the model seed (int).
         temperature: the model temperature, 0.0 corresponds to the most deterministic answers (float).
+        quantized: whether to use 4-bit quantization (bool). Defaults to False (unquantized BF16).
 
         Returns
         --------
@@ -37,12 +39,21 @@ class GenAI:
         """
         # Initialize the client object using the model name and API key.
         self.model = None
-        self.device = 'cuda'
+        self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.model_name = model_name
         self.model_seed = model_seed
         self.temperature = temperature
         self.max_output_tokens = max_output_tokens
         self.max_daily_tokens = 245000 # Each day we receive these free daily tokens.
+
+        # Auto-detect if quantization is requested via model name or flag
+        if '-4bit' in self.model_name:
+            self.quantized = True
+        else:
+            self.quantized = quantized
+
+        # Select torch dtype: BF16 on modern GPUs (A10G/L4/A100), FP16 otherwise
+        torch_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
 
         match self.model_name:
             case name if name.startswith('gpt'):
@@ -60,7 +71,7 @@ class GenAI:
                 if self.model_name.startswith('gpt-5'):
                     reasoning = 'high'
                     if model_name.startswith('gpt-5-mini'):
-                        reasoning = 'minimal'
+                        reasoning = 'none'
 
                     self.parameters.update({
                         'reasoning': {'effort': reasoning},
@@ -79,55 +90,84 @@ class GenAI:
                     'max_output_tokens': self.max_output_tokens
                 }
 
-            case name if name.startswith('Ministral') or name.startswith('Maistros') or name.startswith('EuroLLM'):
+            case name if 'Ministral' in name or 'Maistros' in name:
 
-                if name.startswith('Maistros'):
-                    path = trained_path
-                elif name.startswith('Ministral'):
-                    path = mistral_path
-                elif name.startswith('EuroLLM'):
-                    path = eurollm_path
-
-                # Loading the model tokenizer.
-                self.tokenizer = AutoTokenizer.from_pretrained(
-                    path,
-                    trust_remote_code = True
-                )
-
-                # Causal LMs predict tokens from left to right and use EOS token for padding.
-                self.tokenizer.pad_token = self.tokenizer.eos_token
-                self.tokenizer.padding_side = 'right'
-                
-                # Setting seed for reproducibility.
-                set_seed(model_seed)
-
-                # Loading the model with the necessary args.
-                if name.startswith('EuroLLM'):
-                    self.model = AutoModelForCausalLM.from_pretrained(
-                        path,
-                        device_map = self.device,
-                        trust_remote_code = True
-                    )
-                else:    
+                if self.quantized:
+                    path = trained_path if 'Maistros' in name else mistral_path
+                    self.tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code = True)
+                    self.tokenizer.pad_token = self.tokenizer.eos_token
+                    self.tokenizer.padding_side = 'right'
+                    set_seed(model_seed)
                     self.model = Mistral3ForConditionalGeneration.from_pretrained(
                         path,
                         device_map = self.device,
                         trust_remote_code = True
                     )
-                
+                else:
+                    # Unquantized (BF16)
+                    if 'Maistros' in name:
+                        path = trained_unquantized_path if os.path.exists(trained_unquantized_path) else 'IMISLab/Maistros-8B-Instruct'
+                        self.tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code = True, token = hf_access_token)
+                        self.tokenizer.chat_template = custom_chat_template
+                        self.tokenizer.pad_token = self.tokenizer.eos_token
+                        self.tokenizer.padding_side = 'right'
+                        set_seed(model_seed)
+                        self.model = Mistral3ForConditionalGeneration.from_pretrained(
+                            path,
+                            torch_dtype = torch_dtype,
+                            device_map = 'auto',
+                            trust_remote_code = True,
+                            token = hf_access_token
+                        )
+                    else:
+                        # Ministral base model
+                        path = mistral_unquantized_path if os.path.exists(mistral_unquantized_path) else 'mistralai/Ministral-3-8B-Instruct-2512-BF16'
+                        self.tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code = True, token = hf_access_token)
+                        self.tokenizer.pad_token = self.tokenizer.eos_token
+                        self.tokenizer.padding_side = 'right'
+                        set_seed(model_seed)
+                        self.model = Mistral3ForConditionalGeneration.from_pretrained(
+                            path,
+                            torch_dtype = torch_dtype,
+                            device_map = 'auto',
+                            trust_remote_code = True,
+                            token = hf_access_token
+                        )
+
                 # Setting the model in evaluation mode.
                 self.model.eval()
 
-            case 'ilsp/Llama-Krikri-8B-Instruct' | 'Qwen/Qwen3-8B' | 'TheFinAI/plutus-8B-instruct' | 'google/gemma-3n-E4B-it':
+            case name if 'EuroLLM' in name:
 
-                # Utilize 4-bit normal float double quantization.
-                # Mixed precision is set to bfloat16. 
-                quantization_config = BitsAndBytesConfig(
-                    load_in_4bit = True,
-                    bnb_4bit_quant_type = 'nf4',
-                    bnb_4bit_use_double_quant = True,
-                    bnb_4bit_compute_dtype = torch.bfloat16,
-                )
+                if self.quantized:
+                    path = eurollm_path
+                    self.tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code = True)
+                    self.tokenizer.pad_token = self.tokenizer.eos_token
+                    self.tokenizer.padding_side = 'right'
+                    set_seed(model_seed)
+                    self.model = AutoModelForCausalLM.from_pretrained(
+                        path,
+                        device_map = self.device,
+                        trust_remote_code = True
+                    )
+                else:
+                    # Unquantized (BF16)
+                    path = eurollm_unquantized_path if os.path.exists(eurollm_unquantized_path) else 'utter-project/EuroLLM-9B-Instruct-2512'
+                    self.tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code = True, token = hf_access_token)
+                    self.tokenizer.pad_token = self.tokenizer.eos_token
+                    self.tokenizer.padding_side = 'right'
+                    set_seed(model_seed)
+                    self.model = AutoModelForCausalLM.from_pretrained(
+                        path,
+                        torch_dtype = torch_dtype,
+                        device_map = 'auto',
+                        trust_remote_code = True,
+                        token = hf_access_token
+                    )
+
+                self.model.eval()
+
+            case name if any(k in name for k in ['Krikri', 'Qwen', 'plutus', 'gemma', 'ilsp', 'TheFinAI']):
 
                 # Loading the model tokenizer.
                 self.tokenizer = AutoTokenizer.from_pretrained(
@@ -135,22 +175,34 @@ class GenAI:
                     trust_remote_code = True,
                     token = hf_access_token
                 )
-
-                # Causal LMs predict tokens from left to right and use EOS token for padding.
                 self.tokenizer.pad_token = self.tokenizer.eos_token
                 self.tokenizer.padding_side = 'right'
-
-                # Setting seed for reproducibility.
                 set_seed(model_seed)
 
-                # Loading model with necessary args.
-                self.model = AutoModelForCausalLM.from_pretrained(
-                    self.model_name,
-                    quantization_config = quantization_config,
-                    device_map = self.device,
-                    trust_remote_code = True,
-                    token = hf_access_token
-                )
+                if self.quantized:
+                    # Utilize 4-bit normal float double quantization.
+                    quantization_config = BitsAndBytesConfig(
+                        load_in_4bit = True,
+                        bnb_4bit_quant_type = 'nf4',
+                        bnb_4bit_use_double_quant = True,
+                        bnb_4bit_compute_dtype = torch.bfloat16,
+                    )
+                    self.model = AutoModelForCausalLM.from_pretrained(
+                        self.model_name,
+                        quantization_config = quantization_config,
+                        device_map = self.device,
+                        trust_remote_code = True,
+                        token = hf_access_token
+                    )
+                else:
+                    # Unquantized BF16 / FP16
+                    self.model = AutoModelForCausalLM.from_pretrained(
+                        self.model_name,
+                        torch_dtype = torch_dtype,
+                        device_map = 'auto',
+                        trust_remote_code = True,
+                        token = hf_access_token
+                    )
                 
                 # Setting the model in evaluation mode.
                 self.model.eval()
@@ -231,7 +283,7 @@ class GenAI:
                             # If it is a different error (e.g., 400 Bad Request), crash immediately.
                             raise e
                     
-            case name if name.startswith('Ministral') or name.startswith('Maistros'):
+            case name if 'Ministral' in name or 'Maistros' in name:
                 
                 # Defining the message format.
                 messages = [
@@ -246,8 +298,9 @@ class GenAI:
                     return_dict = True
                 )
 
-                # Sending the tokenized instances to the device.  
-                tokenized = {k: v.to(self.device) for k, v in tokenized.items()}
+                # Sending the tokenized instances to the device.
+                target_device = self.model.device if hasattr(self.model, 'device') else self.device
+                tokenized = {k: v.to(target_device) for k, v in tokenized.items()}
                 input_len = len(tokenized['input_ids'][0])
 
                 # Generating the model output.
@@ -263,7 +316,7 @@ class GenAI:
                 # Decoding the assistant part of the output.
                 decoded_output = self.tokenizer.decode(output[0][input_len:], skip_special_tokens = True)
         
-            case 'ilsp/Llama-Krikri-8B-Instruct':
+            case name if 'Krikri' in name:
 
                 # Defining the message format.
                 messages = [
@@ -279,10 +332,11 @@ class GenAI:
                 )
 
                 # Tokenizing the inputs and send them to the device.
+                target_device = self.model.device if hasattr(self.model, 'device') else self.device
                 input_prompt = self.tokenizer(
                     prompt, 
                     return_tensors = 'pt'
-                ).to(self.device)
+                ).to(target_device)
 
                 # This works regardless of the transformers version or model type.
                 if hasattr(input_prompt, 'input_ids'):
@@ -306,7 +360,7 @@ class GenAI:
                 # Decoding the assistant part of the output.
                 decoded_output = self.tokenizer.batch_decode(outputs[0][input_len:], skip_special_tokens = True)[0]
         
-            case 'Qwen/Qwen3-8B':
+            case name if 'Qwen' in name:
                 # Preparing the message format.
                 messages = [
                     {'role': 'user', 'content': '\n\n'.join((instruction_prompt, user_prompt))}
@@ -321,10 +375,11 @@ class GenAI:
                 )
 
                 # Tokenizing the inputs.
+                target_device = self.model.device if hasattr(self.model, 'device') else self.device
                 model_inputs = self.tokenizer(
                     [text], 
                     return_tensors = 'pt'
-                ).to(self.model.device)
+                ).to(target_device)
 
                 # Get the input length.
                 input_len = len(model_inputs.input_ids[0])
@@ -343,7 +398,7 @@ class GenAI:
                 output_ids = generated_ids[0][input_len:].tolist() 
                 decoded_output = self.tokenizer.decode(output_ids, skip_special_tokens = True).strip('\n')
 
-            case 'EuroLLM-9B-Instruct-2512-4bit':
+            case name if 'EuroLLM' in name:
                 # Preparing the message format.
                 messages = [
                     {'role': 'system', 'content': 'You are EuroLLM --- an AI assistant specialized in European languages that provides safe, educational and helpful answers.'},
@@ -358,10 +413,11 @@ class GenAI:
                 )
 
                 # Tokenizing the inputs.
+                target_device = self.model.device if hasattr(self.model, 'device') else self.device
                 model_inputs = self.tokenizer(
                     text, 
                     return_tensors = 'pt'
-                ).to(self.model.device)
+                ).to(target_device)
 
                 # This works regardless of the transformers version or model type.
                 if hasattr(model_inputs, 'input_ids'):
@@ -385,7 +441,7 @@ class GenAI:
                 # Decoding the assistant part of the output.
                 decoded_output = self.tokenizer.decode(outputs[0][input_len:], skip_special_tokens = True)
             
-            case 'TheFinAI/plutus-8B-instruct':
+            case name if 'plutus' in name.lower():
 
                # Defining the message format.
                 messages = [
@@ -401,10 +457,11 @@ class GenAI:
                 )
 
                 # Tokenizing the inputs and send them to the device.
+                target_device = self.model.device if hasattr(self.model, 'device') else self.device
                 input_prompt = self.tokenizer(
                     prompt, 
                     return_tensors = 'pt'
-                ).to(self.device)
+                ).to(target_device)
 
                 # This works regardless of the transformers version or model type.
                 if hasattr(input_prompt, 'input_ids'):
@@ -428,7 +485,7 @@ class GenAI:
                 # Decoding the assistant part of the output.
                 decoded_output = self.tokenizer.batch_decode(outputs[0][input_len:], skip_special_tokens = True)[0]
 
-            case 'google/gemma-3n-E4B-it':
+            case name if 'gemma' in name.lower():
                 # Constructing the model prompt and message format. 
                 prompt = '\n\n'.join((instruction_prompt, user_prompt))
                 messages = [
@@ -437,13 +494,14 @@ class GenAI:
                 ]
 
                 # Applying the chat template and tokenizing the input.
+                target_device = self.model.device if hasattr(self.model, 'device') else self.device
                 inputs = self.tokenizer.apply_chat_template(
                     messages,
                     add_generation_prompt = True,
                     tokenize = True,
                     return_dict = True,
                     return_tensors = 'pt',
-                ).to(self.model.device)
+                ).to(target_device)
 
                 # Measuring the input length. 
                 input_len = inputs['input_ids'].shape[-1]

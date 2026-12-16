@@ -1,7 +1,9 @@
 import os
+import gc
 import pandas
 import pathlib
 import evaluate
+import torch
 
 from tqdm import tqdm
 from src.llms import *
@@ -15,7 +17,9 @@ def generate_mc_answers(
     dataset: pandas.DataFrame,
     dataset_name: str,
     model_name: str,
-    model: GenAI
+    model: GenAI,
+    results_dir: str = None,
+    force: bool = False
 ) -> pandas.DataFrame:
     """
     Generate multiple-choice answers using GenAI models.
@@ -25,7 +29,9 @@ def generate_mc_answers(
     safe_model_name = model_name.replace('/', '_')
 
     # Define directories.
-    dataset_results_dir = os.path.join(base_dir, 'results', dataset_name)
+    if results_dir is None:
+        results_dir = os.path.join(base_dir, 'results_quantized')
+    dataset_results_dir = os.path.join(results_dir, dataset_name)
     individual_save_dir = os.path.join(dataset_results_dir, safe_model_name)
     
     # Ensure individual model directory exists.
@@ -36,12 +42,12 @@ def generate_mc_answers(
 
     output_list = []
 
-    for i in tqdm(range(len(dataset)), desc = 'Generating responses'):
+    for i in tqdm(range(len(dataset)), desc = f'Generating MC responses ({safe_model_name} on {dataset_name})'):
         row = dataset.iloc[i]
 
         output_file_path = os.path.join(individual_save_dir, f"{row['id']}.csv")
 
-        if os.path.exists(output_file_path):
+        if not force and os.path.exists(output_file_path):
             # Load cached result and append as a dict to keep data structures consistent.
             output_file = pandas.read_csv(output_file_path, index_col = False)
             row_dict = output_file.iloc[0].to_dict()
@@ -95,30 +101,45 @@ def generate_mc_answers(
     return generated_answers
 
 
-def run_mcqa_experiments():
+def run_mcqa_experiments(
+    model_names_to_run: list[str] = None,
+    results_dir: str = None,
+    quantized: bool = False,
+    force: bool = False,
+    datasets: list[str] = None
+):
     """
     Run multiple-choice QA experiments using GenAI models.
+    Supports running a single model, custom results dir, and unquantized/quantized selection.
     """
     # Use the existing model generations to instantly reproduce the results.
-    use_existing_generations = True
+    use_existing_generations = False
 
-    # Ensure base results directory exists.
-    results_dir = os.path.join(project_dir_path, 'results')
+    # Ensure results directory exists.
+    if results_dir is None:
+        results_dir = os.path.join(project_dir_path, 'results_unquantized' if not quantized else 'results_quantized')
     pathlib.Path(results_dir).mkdir(parents = True, exist_ok = True)
 
-    for model_name in model_names:
+    target_models = model_names_to_run if model_names_to_run is not None else model_names
+    target_datasets = datasets if datasets is not None else datasets_mc
+
+    for model_name in target_models:
+        print(f"\n=======================================================")
+        print(f"MCQA Experiment | Model: {model_name} | Quantized: {quantized}")
+        print(f"Output Directory: {results_dir}")
+        print(f"=======================================================\n")
 
         # Initialize model to re-run generations, otherwise it is not required.
         if not use_existing_generations:
-            model = GenAI(model_name)
+            model = GenAI(model_name, quantized = quantized)
         else:
             model = None
         
         safe_model_name = model_name.replace('/', '_')
 
-        for dataset_name in datasets_mc:
+        for dataset_name in target_datasets:
 
-            print(f'\n{dataset_name}\n')
+            print(f'\nDataset: {dataset_name}')
 
             dataset_csv = os.path.join(project_dir_path, 'datasets', f'{dataset_name}.csv')
             if not os.path.exists(dataset_csv):
@@ -135,15 +156,17 @@ def run_mcqa_experiments():
             aggregated_file_path = os.path.join(dataset_results_dir, f'{safe_model_name}-{dataset_name}.csv')
 
             # Check if aggregated file already exists to skip generation.
-            if not os.path.exists(aggregated_file_path):
+            if force or not os.path.exists(aggregated_file_path):
                 # Generate model answers.
                 generate_mc_answers(
                     base_dir = project_dir_path,
                     dataset = original_dataset,
                     dataset_name = dataset_name,
                     model_name = model_name,
-                    model = model
-               )
+                    model = model,
+                    results_dir = results_dir,
+                    force = force
+                )
             
             # Retrieve the generated dataset.
             generated_dataset = pandas.read_csv(aggregated_file_path, index_col = False)
@@ -154,11 +177,14 @@ def run_mcqa_experiments():
                 generated_dataset,
             )
 
-            print(f'{safe_model_name}: ', round(accuracy_score * 100, 2))
+            print(f'Accuracy for {safe_model_name} on {dataset_name}: {round(accuracy_score * 100, 2)}%')
 
         # Delete model from VRAM to make room for the next one.
-        del model
-        torch.cuda.empty_cache()
+        if model is not None:
+            del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        gc.collect()
 
     return
 
@@ -168,13 +194,17 @@ def generate_answers(
     dataset: pandas.DataFrame,
     dataset_name: str,
     model_name: str,
-    model: GenAI
+    model: GenAI,
+    results_dir: str = None,
+    force: bool = False
 ) -> pandas.DataFrame:
     """
     Generate open-ended answers using GenAI models.
     """
     safe_model_name = model_name.replace('/', '_')
-    dataset_results_dir = os.path.join(base_dir, 'results', dataset_name)
+    if results_dir is None:
+        results_dir = os.path.join(base_dir, 'results_quantized')
+    dataset_results_dir = os.path.join(results_dir, dataset_name)
     individual_save_dir = os.path.join(dataset_results_dir, safe_model_name)
     
     pathlib.Path(individual_save_dir).mkdir(parents = True, exist_ok = True)
@@ -184,11 +214,11 @@ def generate_answers(
 
     output_list = []
 
-    for i in tqdm(range(len(dataset)), desc = f'Generating responses ({safe_model_name})'):
+    for i in tqdm(range(len(dataset)), desc = f'Generating OE responses ({safe_model_name} on {dataset_name})'):
         row = dataset.iloc[i]
         output_file_path = os.path.join(individual_save_dir, f"{row['id']}.csv")
 
-        if os.path.exists(output_file_path):
+        if not force and os.path.exists(output_file_path):
             output_file = pandas.read_csv(output_file_path, index_col = False)
             row_dict = output_file.iloc[0].to_dict()
             output_list.append(row_dict)
@@ -228,25 +258,33 @@ def evaluate_with_bertscore(
     generated_dataset: pandas.DataFrame,
     dataset_name: str,
     model_name: str,
-    bertscore_metric
+    bertscore_metric,
+    evals_dir: str = None,
+    force: bool = False,
+    device: str = None
 ) -> pandas.DataFrame:
     """
     Evaluate generated answers against gold answers using Hugging Face's BERTScore.
     """
     safe_model_name = model_name.replace('/', '_')
-    dataset_results_dir = os.path.join(base_dir, 'evaluations', dataset_name)
+    if evals_dir is None:
+        evals_dir = os.path.join(base_dir, 'evaluations_quantized')
+    dataset_results_dir = os.path.join(evals_dir, dataset_name)
     individual_eval_dir = os.path.join(dataset_results_dir, safe_model_name)
     
     pathlib.Path(individual_eval_dir).mkdir(parents = True, exist_ok = True)
 
+    if device is None:
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+
     evaluated_list = []
 
-    for i in tqdm(range(len(generated_dataset)), desc = f'Evaluating with BERTScore ({safe_model_name})'):
+    for i in tqdm(range(len(generated_dataset)), desc = f'Evaluating BERTScore ({safe_model_name})'):
         row = generated_dataset.iloc[i]
         eval_file_path = os.path.join(individual_eval_dir, f"{row['id']}_eval.csv")
 
         # If already evaluated, load and skip
-        if os.path.exists(eval_file_path):
+        if not force and os.path.exists(eval_file_path):
             eval_file = pandas.read_csv(eval_file_path, index_col = False)
             evaluated_list.append(eval_file.iloc[0].to_dict())
             continue
@@ -254,12 +292,12 @@ def evaluate_with_bertscore(
         reference_answer = str(row['reference_answer'])
         generated_answer = str(row['generated_answer'])
 
-        # Compute BERTScore using CPU for Greek text.
+        # Compute BERTScore using target device for Greek text.
         results = bertscore_metric.compute(
             predictions = [generated_answer], 
             references = [reference_answer], 
             lang = 'el',
-            device = 'cpu'
+            device = device
         )
 
         row_dict = row.to_dict()
@@ -280,32 +318,51 @@ def evaluate_with_bertscore(
     return evaluated_dataset
 
 
-def run_bertscore_experiments():
+def run_bertscore_experiments(
+    model_names_to_run: list[str] = None,
+    results_dir: str = None,
+    evals_dir: str = None,
+    quantized: bool = False,
+    force: bool = False,
+    datasets: list[str] = None,
+    device: str = None
+):
     """
     Run generation and BERTScore evaluation experiments.
+    Supports running a single model, custom directories, and unquantized/quantized selection.
     """
     # Use the existing model generations to instantly reproduce the results.
-    use_existing_generations = True
+    use_existing_generations = False
 
     # Set the results and evaluations directories.
-    results_dir = os.path.join(project_dir_path, 'results')
-    evals_dir = os.path.join(project_dir_path, 'evaluations')
+    if results_dir is None:
+        results_dir = os.path.join(project_dir_path, 'results_unquantized' if not quantized else 'results_quantized')
+    if evals_dir is None:
+        evals_dir = os.path.join(project_dir_path, 'evaluations_unquantized' if not quantized else 'evaluations_quantized')
     
     pathlib.Path(results_dir).mkdir(parents = True, exist_ok = True)
     pathlib.Path(evals_dir).mkdir(parents = True, exist_ok = True)
 
+    target_models = model_names_to_run if model_names_to_run is not None else model_names
+    target_datasets = datasets if datasets is not None else datasets_oe
+
     # Generate for each model.
-    for model_name in model_names:
+    for model_name in target_models:
+        print(f"\n=======================================================")
+        print(f"Open-Ended QA Generation | Model: {model_name} | Quantized: {quantized}")
+        print(f"Output Directory: {results_dir}")
+        print(f"=======================================================\n")
+
         safe_model_name = model_name.replace('/', '_')
         
         # Initialize model to re-run generations, otherwise it is not required.
         if not use_existing_generations:
-            model = GenAI(model_name)
+            model = GenAI(model_name, quantized = quantized)
         else:
             model = None
 
         # Generate answers for the open-ended QA datasets.
-        for dataset_name in datasets_oe:
+        for dataset_name in target_datasets:
             dataset_csv = os.path.join(project_dir_path, 'datasets', f'{dataset_name}.csv')
             original_dataset = pandas.read_csv(dataset_csv, index_col = False)
 
@@ -313,28 +370,34 @@ def run_bertscore_experiments():
             pathlib.Path(dataset_results_dir).mkdir(parents = True, exist_ok = True)
             aggregated_file_path = os.path.join(dataset_results_dir, f'{safe_model_name}-{dataset_name}.csv')
 
-            if not os.path.exists(aggregated_file_path):
+            if force or not os.path.exists(aggregated_file_path):
                 generate_answers(
                     base_dir = project_dir_path,
                     dataset = original_dataset,
                     dataset_name = dataset_name,
                     model_name = model_name,
-                    model = model
-               )
+                    model = model,
+                    results_dir = results_dir,
+                    force = force
+                )
         
-        del model
-        torch.cuda.empty_cache()
+        if model is not None:
+            del model
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        gc.collect()
 
     # Load the BERTScore metric once outside the loop.
     print('\nLoading BERTScore metric...')
     bertscore_metric = evaluate.load('bertscore')
+    bert_device = device if device is not None else ('cuda' if torch.cuda.is_available() else 'cpu')
 
     # Evaluate each model response.
-    for model_name in model_names:
+    for model_name in target_models:
         safe_model_name = model_name.replace('/', '_')
         
-        for dataset_name in datasets_oe:
-            print(f'\n{dataset_name}\n')
+        for dataset_name in target_datasets:
+            print(f'\nEvaluating {dataset_name} for {safe_model_name}...')
             
             generated_file_path = os.path.join(results_dir, dataset_name, f'{safe_model_name}-{dataset_name}.csv')
             if not os.path.exists(generated_file_path):
@@ -347,13 +410,16 @@ def run_bertscore_experiments():
             pathlib.Path(dataset_eval_dir).mkdir(parents = True, exist_ok = True)
             aggregated_eval_path = os.path.join(dataset_eval_dir, f'{safe_model_name}-{dataset_name}_evaluated.csv')
 
-            if not os.path.exists(aggregated_eval_path):
+            if force or not os.path.exists(aggregated_eval_path):
                 evaluated_dataset = evaluate_with_bertscore(
                     base_dir = project_dir_path,
                     generated_dataset = generated_dataset,
                     dataset_name = dataset_name,
                     model_name = model_name,
-                    bertscore_metric = bertscore_metric
+                    bertscore_metric = bertscore_metric,
+                    evals_dir = evals_dir,
+                    force = force,
+                    device = bert_device
                 )
             else:
                 evaluated_dataset = pandas.read_csv(aggregated_eval_path, index_col = False)
@@ -371,8 +437,8 @@ def run_statistical_significance_tests():
     """
 
     # Ensure base results and evaluation directories exist.
-    results_dir = os.path.join(project_dir_path, 'results')
-    evals_dir = os.path.join(project_dir_path, 'evaluations')
+    results_dir = os.path.join(project_dir_path, 'results_quantized')
+    evals_dir = os.path.join(project_dir_path, 'evaluations_quantized')
 
     pathlib.Path(results_dir).mkdir(parents = True, exist_ok = True)
     pathlib.Path(evals_dir).mkdir(parents = True, exist_ok = True)

@@ -122,7 +122,7 @@ def fine_tune_conversational_QA():
         lora_dropout = 0.1,
         bias = 'none',
         task_type = 'CAUSAL_LM', # TaskType.CAUSAL_LM
-        fan_in_fan_out = 'False',
+        fan_in_fan_out = False,
         target_modules = [
             'q_proj',
             'k_proj',

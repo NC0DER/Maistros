@@ -2,9 +2,16 @@ import os
 import json
 import numpy
 import pandas
-import seaborn as sns
-import matplotlib.pyplot as plt
-import matplotlib.patches as patches
+try:
+    import seaborn as sns
+except ImportError:
+    sns = None
+try:
+    import matplotlib.pyplot as plt
+    import matplotlib.patches as patches
+except ImportError:
+    plt = None
+    patches = None
 
 
 from tqdm import tqdm
@@ -12,15 +19,27 @@ from src.utils import *
 from src.config import *
 
 
-def load_datasets() -> list[pandas.DataFrame]:
+# Mapping of dataset files to display labels matching GreekGemma
+dataset_label_pairs = [
+    ('greek_pcr', 'GPCR'),
+    ('include', 'INCLUDE'),
+    ('mcqa_greek_asep', 'MCQA Greek ASEP '),
+    ('medical_mcqa_greek', 'Greek Medical MCQA'),
+    ('plutus_qa_test', 'Plutus QA'),
+    ('truthful_qa_greek', 'Truthful QA Greek'),
+    ('greek_mmlu_greek_specific', 'GreekMMLU'),
+    ('DemosQA', 'DemosQA'),
+    ('greek_civics_qa', 'Greek Civics QA'),
+    ('CulturaQA', 'CulturaQA'),
+]
+
+
+def load_datasets() -> list[tuple[str, str, pandas.DataFrame]]:
     dataframes_list = []
 
-    # Get the two different types of datasets.
-    datasets = datasets_mc + datasets_oe
-
-    for dataset_name in datasets:
-        file_path = os.path.join(project_dir_path,'datasets', f'{dataset_name}.csv')
-        dataframes_list.append(pandas.read_csv(file_path, index_col = False))
+    for dataset_name, label in dataset_label_pairs:
+        file_path = os.path.join(project_dir_path, 'datasets', f'{dataset_name}.csv')
+        dataframes_list.append((dataset_name, label, pandas.read_csv(file_path, index_col = False)))
     return dataframes_list
 
 
@@ -30,11 +49,11 @@ def get_stats_dict(label, data, category):
     return {
         'Dataset': label,
         'Type': category,
+        'Mean': round(numpy.mean(data), 2),
         'Min': numpy.min(data),
         'P5': round(p5, 1),
         'P25 (Q1)': p25,
         'P50 (Median)': p50,
-        'Mean': round(numpy.mean(data), 2),
         'P75 (Q3)': p75,
         'P95': p95,
         'P99': p99,
@@ -43,8 +62,8 @@ def get_stats_dict(label, data, category):
     }
 
 
-def analyze():
-    dfs = load_datasets()
+def analyze(output_filename: str = 'dataset_length_statistics_corrected.csv'):
+    dataset_entries = load_datasets()
     question_length_lists = []
     best_answer_length_lists = []
     all_stats_records = []
@@ -55,22 +74,18 @@ def analyze():
 
     print('\nAnalyzing Datasets & Identifying Outliers...\n')
 
-    labels = [
-        'GPCR', 'INCLUDE', 'MCQA Greek ASEP', 
-        'Greek Medical MCQA', 'Plutus QA', 
-        'Truthful QA Greek', 'GreekMMLU', 
-        'DemosQA', 'Greek Civics QA', 'CulturaQA'
-    ]
-
-    for label, df in tqdm(zip(labels, dfs), total = len(labels)):
+    for dataset_name, label, df in tqdm(dataset_entries, total = len(dataset_entries)):
         
         # Measure lengths in tokens.
         current_q_lengths = measure_token_lengths(df, 'question')
 
-        if label not in ['CulturaQA']:
+        # Safely determine the answer column based on columns present in the dataset.
+        if 'best_answer' in df.columns:
             current_a_lengths = measure_token_lengths(df, 'best_answer')
-        else:
+        elif 'answer' in df.columns:
             current_a_lengths = measure_token_lengths(df, 'answer')
+        else:
+            raise ValueError(f"No answer column found in dataset '{dataset_name}'.")
 
         # Attach lengths to the dataframe temporarily for ID lookup.
         df['temp_q_len'] = current_q_lengths
@@ -86,8 +101,8 @@ def analyze():
 
         # Print highlights.
         print(f'\n[{label}] Highlights:')
-        print(f'  - Max Question Length: {df['temp_q_len'].max()} (ID: {get_sample_id(df, max_q_idx)})')
-        print(f'  - Max Answer Length:   {df['temp_a_len'].max()} (ID: {get_sample_id(df, max_a_idx)})')
+        print(f'  - Max Question Length: {df["temp_q_len"].max()} (ID: {get_sample_id(df, max_q_idx)})')
+        print(f'  - Max Answer Length:   {df["temp_a_len"].max()} (ID: {get_sample_id(df, max_a_idx)})')
         
         if not len1_qs.empty:
             print(f'  - Samples with Q-Length 1 (IDs): {df.loc[len1_qs.index[:5]].apply(lambda x: get_sample_id(df, x.name), axis = 1).tolist()}')
@@ -103,10 +118,11 @@ def analyze():
 
     # Save the dataframe to a .csv.
     stats_df = pandas.DataFrame(all_stats_records)
-    save_dir = os.path.join(project_dir_path, 'dataset_length_statistics.csv')
+    save_dir = os.path.join(project_dir_path, output_filename)
     stats_df.to_csv(save_dir, index = False)
+    print(f'\n[Success] Statistics saved to {save_dir}')
 
-    return
+    return stats_df
 
 
 def plot_train_val_losses():

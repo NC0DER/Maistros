@@ -1,0 +1,17 @@
+﻿Metric,Value
+Reviewers,Annotator 1 vs Annotator 2
+Cohen's Kappa (Unweighted),0.7239
+Cohen's Kappa (Linear-Weighted),0.7487
+Cohen's Kappa (Quadratic-Weighted),0.7779
+Exact Agreement (%),84.00%
+Adjacent Agreement (%),98.00%
+Overall Spearman r_s (Human vs BERTScore),0.5610 (p=1.2688e-09)
+Overall Pearson r (Human vs BERTScore),0.5642 (p=9.8068e-10)
+GPT-5-mini Mean Human Score (1-3),1.810 +/- 0.669
+GPT-5-mini Score Dist (1/2/3),35/49/16
+GPT-5-mini Mean BERTScore F1,73.85%
+Maistros-8B Mean Human Score (1-3),1.350 +/- 0.582
+Maistros-8B Score Dist (1/2/3),74/17/9
+Maistros-8B Mean BERTScore F1,71.25%
+Paired Wilcoxon p-value (GPT-5 vs Maistros),1.6036e-04 (stat=92.00)
+Win/Tie/Loss (GPT-5 / Tie / Maistros),29 / 15 / 6

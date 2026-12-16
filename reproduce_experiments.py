@@ -5,8 +5,8 @@ from src.evaluate import (
 )
 
 def reproduce_experiments():
-    run_mcqa_experiments()
-    run_bertscore_experiments()
+    run_mcqa_experiments(quantized = True)
+    run_bertscore_experiments(quantized = True)
     run_statistical_significance_tests()
 
     return
