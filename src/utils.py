@@ -99,6 +99,8 @@ def extract_letter(answer: str) -> str:
 def extract_letter_from_generated_answer(answer: str, possible_answers: str) -> str:
     """
     Extracts the answer letter (Α-Ω) from the generated answer using Regex and Fuzzy Matching.
+    Combines layout/article-guarded regexes, Greek keyword matching, valid-option-letter
+    validation, and sentence-level fuzzy text matching.
 
     Parameters
     -----------
@@ -109,65 +111,145 @@ def extract_letter_from_generated_answer(answer: str, possible_answers: str) -> 
     --------
     str: The extracted letter (Α-Ω) if found, otherwise 'No match'.
     """
-    # Skip erroneous NaN values.
-    if isinstance(answer, float) and math.isnan(answer):
-        answer = ''
-    
-    # Normalize whitespaces.
-    answer = ' '.join(answer.split())
+    # Guard against NaN, None, non-string, or blank values.
+    if answer is None or (isinstance(answer, float) and math.isnan(answer)):
+        return 'No match'
+    if not isinstance(answer, str) or not answer.strip():
+        return 'No match'
 
-    # Safely extract and format options.
-    options = [opt.strip() for opt in possible_answers.strip().split('\n\n') if opt.strip()]
-    options_without_letter = [re.sub(r'^[Α-Ω][.:)]\s*[\'"]?', '', opt).strip(' "\'') for opt in options]
+    raw = answer.replace('\r\n', '\n').strip()
 
-    # Case 1: Very short answer length.
-    if len(answer) < 4:
-        if (match := re.search(r'\b([Α-Ω])\b', answer)):
+    # Safely extract and format options (handles str, list, or None; CRLF-safe).
+    if isinstance(possible_answers, str):
+        raw_options = possible_answers.replace('\r\n', '\n').strip().split('\n\n')
+    elif isinstance(possible_answers, list):
+        raw_options = possible_answers
+    else:
+        raw_options = []
+
+    options = [opt.strip() for opt in raw_options if isinstance(opt, str) and opt.strip()]
+    valid_letters = {opt[0] for opt in options if opt}
+    options_without_letter = [
+        re.sub(r'^[Α-Ω][.:)]\s*[\'"]?', '', opt).strip(' "\'')
+        for opt in options
+    ]
+
+    def is_valid(letter: str) -> bool:
+        return bool(letter) and (not valid_letters or letter in valid_letters)
+
+    # Case 1: Very short answer length (e.g., "Α", "Β.", "(Γ)", "**Δ").
+    if len(raw) < 4:
+        if (match := re.search(r'\b([Α-Ω])\b', raw)) and is_valid(match.group(1)):
             return match.group(1)
 
-    # Case 2: Exact option match.
-    elif answer in options:
-        return answer[0]
-        
-    # Case 3: Bold letter detection (e.g., **A**, **B.**).
-    elif (match := re.search(r'\*\*([Α-Ω])[.:)]*\*\*', answer)):
+    # Case 2: Exact option match (raw or whitespace-normalized).
+    if raw in options:
+        return raw[0]
+    norm_raw = ' '.join(raw.split())
+    norm_options = [' '.join(opt.split()) for opt in options]
+    if norm_raw in norm_options:
+        return options[norm_options.index(norm_raw)][0]
+
+    # Case 3: Bold letter detection (e.g., **Α**, **Β.**, **Γ)**).
+    if (match := re.search(r'\*\*([Α-Ω])[.:)]*\*\*', raw)) and is_valid(match.group(1)):
         return match.group(1)
 
-    # Case 4: Keyword phrase extraction.
-    elif (match := re.search(r'[αΑ]πάντηση\s*(?:είναι\s*(?:η\s*)?)?(?:το\s*γράμμα\s*)?(?:η\s*επιλογή\s*)?[:.]?\s*[*"\'(]*([Α-Ω])\b', answer)):
+    # Case 4: Letter isolated on its own line.
+    if (match := re.search(r'\n([Α-Ω])\n', raw)) and is_valid(match.group(1).strip()):
+        return match.group(1).strip()
+
+    # Case 5: Response begins with letter followed by newline.
+    if (match := re.search(r'^([Α-Ω])\n', raw)) and is_valid(match.group(1).strip()):
+        return match.group(1).strip()
+
+    # Case 6: Letter at start of response (excluding Greek articles Η, Ο).
+    if (match := re.match(r'^([Α-ΖΘ-ΞΠ-Ω])(?:[.)\s]|$)', raw)) and is_valid(match.group(1)):
         return match.group(1)
 
-    # Case 5: Fuzzy text matching.
-    else:
-        answer_sentences = re.split(r'[.!?]\s+', answer.lower())
-        
-        best_ratio = 0.0
-        best_match_index = -1
-        
-        for i, option_text in enumerate(options_without_letter):
-            opt_lower = option_text.lower()
-            
-            # Case 5a: Substring match.
-            if opt_lower in answer.lower():
-                return options[i][0]
-                
-            # Case 5b: Sentence-level fuzzy matching.
-            for sentence in answer_sentences:
-                ratio = difflib.SequenceMatcher(None, opt_lower, sentence).ratio()
-                if ratio > best_ratio:
-                    best_ratio = ratio
-                    best_match_index = i
-        
-        # Threshold for acceptable fuzzy match.
-        if best_ratio > 0.75:
-            return options[best_match_index][0]
+    # Case 7: Greek article letters Η/Ο at start of response only if punctuated or standalone.
+    if (match := re.match(r'^([ΗΟ])(?:[.)]|$)', raw)) and is_valid(match.group(1)):
+        return match.group(1)
 
-    # Condition 6: Most frequent letter fallback.
-    matches = re.findall(r'\b([Α-Ω])[.:\)\'\"(\*+)]', answer)
+    # Case 8: Keyword phrase extraction (Greek answer/choice phrases).
+    keyword_pattern = (
+        r'(?:[αΑ]πάντηση|[εΕ]πιλογή)'
+        r'(?:\s+από\s+τις\s+διαθέσιμες)?'
+        r'(?:\s*είναι(?:\s+(?:ο|η|το|οι|τα))?)?'
+        r'(?:\s+το\s+γράμμα)?'
+        r'(?:\s+η\s+επιλογή)?'
+        r'\s*[:.]?\s*(?:\*+)?[\'\"]?[\(]?\s*(?P<letter>[Α-Ω])\b'
+    )
+    if (match := re.search(keyword_pattern, raw)) and is_valid(match.group('letter')):
+        return match.group('letter')
+
+    # Case 9: Fallback single non-article letter at start of response.
+    if (match := re.match(r'^([Α-ΖΘ-ΞΠ-Ω])\b', raw)) and is_valid(match.group(1)):
+        return match.group(1)
+
+    # Case 10: Option text matching (exact substring + sentence-level fuzzy matching).
+    clean_answer = ' '.join(raw.lower().split())
+    answer_sentences = re.split(r'[.!?]\s+', clean_answer)
+
+    best_ratio = 0.0
+    best_match_index = -1
+
+    for i, option_text in enumerate(options_without_letter):
+        opt_lower = ' '.join(option_text.strip('"\' .').lower().split())
+        if not opt_lower:
+            continue
+
+        # Case 10a: Substring match.
+        if opt_lower in clean_answer:
+            return options[i][0]
+
+        # Case 10b: Sentence-level fuzzy matching.
+        for sentence in answer_sentences:
+            ratio = difflib.SequenceMatcher(None, opt_lower, sentence).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_match_index = i
+
+    # Threshold for acceptable fuzzy match.
+    if best_ratio > 0.75 and best_match_index != -1:
+        return options[best_match_index][0]
+
+    # Case 11: Most frequent punctuated letter fallback.
+    matches = [m for m in re.findall(r'\b([Α-Ω])[.:\)\'\"(\*+)]', raw) if is_valid(m)]
     if matches:
         return max(matches, key = matches.count)
 
     return 'No match'
+
+
+def extract_predictions_for_dataset(
+        original_dataset: pandas.DataFrame,
+        generated_dataset: pandas.DataFrame) -> list[str]:
+    """
+    Extracts predicted answer letters for a generated dataset, aligning options
+    by 'id' when available and falling back to positional alignment otherwise.
+    """
+    use_id = 'id' in original_dataset.columns and 'id' in generated_dataset.columns
+    if use_id:
+        orig_lookup = original_dataset.assign(
+            _id_str = original_dataset['id'].astype(str)
+        ).set_index('_id_str')
+
+    y_pred = []
+    for pos, (_, row) in enumerate(generated_dataset.iterrows()):
+        if use_id:
+            row_id = str(row['id'])
+            if row_id in orig_lookup.index:
+                options = orig_lookup.loc[row_id, 'answers']
+                if isinstance(options, pandas.Series):
+                    options = options.iloc[0]
+            else:
+                options = original_dataset['answers'].iloc[pos] if pos < len(original_dataset) else ''
+        else:
+            options = original_dataset['answers'].iloc[pos]
+
+        y_pred.append(extract_letter_from_generated_answer(row['generated_answer'], options))
+
+    return y_pred
 
 
 def calculate_accuracy_score(original_dataset: pandas.DataFrame, generated_dataset: pandas.DataFrame) -> float:
@@ -184,14 +266,7 @@ def calculate_accuracy_score(original_dataset: pandas.DataFrame, generated_datas
     accuracy: the accuracy score (float).
     """
 
-    y_pred = [
-        extract_letter_from_generated_answer(answer, options)
-            for answer, options in zip(
-                generated_dataset['generated_answer'], 
-                original_dataset['answers']
-            )
-    ]
-
+    y_pred = extract_predictions_for_dataset(original_dataset, generated_dataset)
     y_true = generated_dataset['correct_answer'].to_list()
 
     accuracy = accuracy_score(y_true, y_pred)
@@ -217,22 +292,8 @@ def calculate_mcnemar(
     p_value: the p_value score (float).
     """
 
-    y_base = numpy.array([
-        extract_letter_from_generated_answer(answer, options)
-            for answer, options in zip(
-                generated_dataset_base['generated_answer'], 
-                original_dataset['answers']
-            )
-    ])
-        
-    y_finetuned = numpy.array([
-        extract_letter_from_generated_answer(answer, options)
-            for answer, options in zip(
-                generated_dataset_fine_tuned['generated_answer'], 
-                original_dataset['answers']
-            )
-    ])
-
+    y_base = numpy.array(extract_predictions_for_dataset(original_dataset, generated_dataset_base))
+    y_finetuned = numpy.array(extract_predictions_for_dataset(original_dataset, generated_dataset_fine_tuned))
     y_true = numpy.array(generated_dataset_base['correct_answer'].to_list())
 
     # Create the 2x2 contingency table
@@ -307,22 +368,8 @@ def bootstrap_accuracy_diff(
     # Set random seed for reproducibility.
     numpy.random.seed(random_seed)
 
-    y_base = numpy.array([
-        extract_letter_from_generated_answer(answer, options)
-            for answer, options in zip(
-                generated_dataset_base['generated_answer'], 
-                original_dataset['answers']
-            )
-    ])
-        
-    y_fine_tuned = numpy.array([
-        extract_letter_from_generated_answer(answer, options)
-            for answer, options in zip(
-                generated_dataset_fine_tuned['generated_answer'], 
-                original_dataset['answers']
-            )
-    ])
-
+    y_base = numpy.array(extract_predictions_for_dataset(original_dataset, generated_dataset_base))
+    y_fine_tuned = numpy.array(extract_predictions_for_dataset(original_dataset, generated_dataset_fine_tuned))
     y_true = numpy.array(generated_dataset_base['correct_answer'].to_list())
     
     n_iterations = 10000

@@ -5,7 +5,7 @@ from sklearn.metrics import accuracy_score
 
 from src.config import project_dir_path, datasets_mc, datasets_oe
 from src.utils import (
-    extract_letter_from_generated_answer,
+    extract_predictions_for_dataset,
     calculate_mcnemar,
     calculate_wilcoxon_signed_rank,
 )
@@ -14,14 +14,8 @@ from src.utils import (
 def compute_mcqa_stats(orig_df, base_df, ft_df, n_iterations=10000, random_seed=42):
     np.random.seed(random_seed)
 
-    y_base = np.array([
-        extract_letter_from_generated_answer(ans, opts)
-        for ans, opts in zip(base_df["generated_answer"], orig_df["answers"])
-    ])
-    y_ft = np.array([
-        extract_letter_from_generated_answer(ans, opts)
-        for ans, opts in zip(ft_df["generated_answer"], orig_df["answers"])
-    ])
+    y_base = np.array(extract_predictions_for_dataset(orig_df, base_df))
+    y_ft = np.array(extract_predictions_for_dataset(orig_df, ft_df))
     y_true = np.array(base_df["correct_answer"].to_list())
 
     p_value = calculate_mcnemar(orig_df, base_df, ft_df)
